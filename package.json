@@ -1,14 +1,15 @@
 {
   "name": "@cairnscale/uk-shop-payout-reconciler",
   "version": "1.0.0",
-  "description": "Zero-dependency exact pence reconciliation bridge comparing Shopify, WooCommerce, and Stripe CSV payouts against Xero or FreeAgent postings.",
+  "description": "Match shop payouts to ledger entries by order reference and report fees, refunds and differences in exact pence.",
   "type": "module",
   "main": "./index.mjs",
   "bin": {
-    "uk-shop-payout-reconciler": "./index.mjs"
+    "uk-shop-payout-reconciler": "./cli.mjs"
   },
   "scripts": {
-    "test": "node --test test.mjs"
+    "test": "node --test",
+    "test:pack": "node --test pack.test.mjs"
   },
   "keywords": [
     "shopify",
@@ -28,5 +29,15 @@
     "url": "https://github.com/cairnscale/uk-shop-payout-reconciler/issues"
   },
   "author": "cairnscale <hello@cairnscale.uk>",
-  "license": "MIT"
+  "license": "MIT",
+  "files": [
+    "CITATION.cff",
+    "SECURITY.md",
+    "cli.mjs",
+    "contract.mjs",
+    "csv.mjs",
+    "index.mjs",
+    "schema.mjs",
+    "validate.mjs"
+  ]
 }

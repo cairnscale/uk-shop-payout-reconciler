@@ -1,28 +1,82 @@
-#!/usr/bin/env node
-import { parseCsv, parseGbpPence, formatPenceGbp } from '../uk-vat-cis-preflight/index.mjs';
+import { ownRows, parseCsv, parseGbpPence, formatPenceGbp } from './csv.mjs';
+import { inputSchema, outputSchema } from './contract.mjs';
+import { MAX_BYTES, checkOutput, fail, tool, validate } from './validate.mjs';
 
-function normaliseOrderRef(ref) {
-  return String(ref ?? '').trim().replace(/^#/, '').toUpperCase();
+export { inputSchema, outputSchema, parseCsv, parseGbpPence, formatPenceGbp };
+
+const shopColumns = {
+  order_ref: ['order_ref', 'order_id', 'reference', 'name'],
+  gross_gbp: ['gross_gbp', 'gross', 'total'],
+  fee_gbp: ['fee_gbp', 'fee'],
+  refund_gbp: ['refund_gbp', 'refund'],
+};
+const ledgerColumns = {
+  order_ref: ['order_ref', 'reference', 'invoice_number'],
+  posted_gbp: ['posted_gbp', 'amount', 'total'],
+};
+
+function amount(value, path, required = true) {
+  if (required && (value == null || (typeof value === 'string' && !value.trim()))) {
+    fail('REQUIRED_PROPERTY', path);
+  }
+  if (String(value).length > 32) fail('PAYLOAD_TOO_LARGE', path, RangeError);
+  return parseGbpPence(value, path);
 }
 
-export { parseCsv, parseGbpPence, formatPenceGbp };
+function normaliseOrderRef(ref, path) {
+  if (typeof ref === 'number') {
+    if (!Number.isFinite(ref)) fail('INVALID_TYPE', path);
+    if (!Number.isSafeInteger(ref)) fail('OUT_OF_RANGE', path, RangeError);
+  }
+  const value = String(ref ?? '').trim();
+  if (value === '' || value === '#') return '';
+  const error = validate(inputSchema.properties.shopRows.items.properties.order_ref, value);
+  if (error) fail(error.code, path);
+  return value.replace(/^#/, '').toUpperCase();
+}
+
+export const run = tool(inputSchema, outputSchema, ({ shopRows, ledgerRows }) => calculate(shopRows, ledgerRows));
+
+export function reconcilePayoutCsv(shop, ledger) {
+  if (typeof shop !== 'string' || typeof ledger !== 'string') fail('INVALID_TYPE', '$');
+  if (Buffer.byteLength(shop) + Buffer.byteLength(ledger) > MAX_BYTES) fail('PAYLOAD_TOO_LARGE', '$', RangeError);
+  const shopRows = parseCsv(shop, {
+    requiredColumns: [shopColumns.order_ref, shopColumns.gross_gbp],
+    allowedColumns: Object.values(shopColumns).flat(),
+  });
+  const ledgerRows = parseCsv(ledger, {
+    requiredColumns: [ledgerColumns.order_ref, ledgerColumns.posted_gbp],
+    allowedColumns: Object.values(ledgerColumns).flat(),
+  });
+  return reconcileShopPayouts(shopRows, ledgerRows);
+}
 
 /**
- * Reconcile ecommerce gateway exports (gross, fee, refund) against Xero/FreeAgent posted rows
- * in BigInt integer pence.
+ * Reconcile gross sales, fees and refunds against ledger entries in integer pence.
  */
 export function reconcileShopPayouts(shopRows, ledgerRows) {
+  // ownRows counts both arrays, including the brackets.
+  const budget = { remaining: MAX_BYTES - '{"shopRows":[],"ledgerRows":[]}'.length + 4 };
+  const sales = ownRows(shopRows, '$.shopRows', shopColumns, budget);
+  const postings = ownRows(ledgerRows, '$.ledgerRows', ledgerColumns, budget);
+  return checkOutput(outputSchema, calculate(sales, postings));
+}
+
+function calculate(sales, postings) {
   const shopMap = new Map();
   let shopGross = 0n;
   let shopFees = 0n;
   let shopRefunds = 0n;
 
-  for (const row of shopRows) {
-    const ref = normaliseOrderRef(row.order_ref ?? row.order_id ?? row.reference ?? row.name);
+  for (const [index, entry] of sales.entries()) {
+    // Ignore inherited fees and refunds when the optional columns are absent.
+    const row = { __proto__: null, ...entry };
+    const path = '$.shopRows[' + index + ']';
+    const ref = normaliseOrderRef(row.order_ref, path + '.order_ref');
     if (!ref) continue;
-    const gross = parseGbpPence(row.gross_gbp ?? row.gross ?? row.total);
-    const fee = parseGbpPence(row.fee_gbp ?? row.fee ?? 0);
-    const refund = parseGbpPence(row.refund_gbp ?? row.refund ?? 0);
+    const gross = amount(row.gross_gbp, path + '.gross_gbp');
+    const fee = amount(row.fee_gbp, path + '.fee_gbp', false);
+    const refund = amount(row.refund_gbp, path + '.refund_gbp', false);
     const netExpected = gross - fee - refund;
 
     shopGross += gross;
@@ -43,10 +97,11 @@ export function reconcileShopPayouts(shopRows, ledgerRows) {
   let ledgerPosted = 0n;
   const duplicateLedgerRefs = [];
 
-  for (const row of ledgerRows) {
-    const ref = normaliseOrderRef(row.order_ref ?? row.reference ?? row.invoice_number);
+  for (const [index, row] of postings.entries()) {
+    const path = '$.ledgerRows[' + index + ']';
+    const ref = normaliseOrderRef(row.order_ref, path + '.order_ref');
     if (!ref) continue;
-    const posted = parseGbpPence(row.posted_gbp ?? row.amount ?? row.total);
+    const posted = amount(row.posted_gbp, path + '.posted_gbp');
     ledgerPosted += posted;
     const prev = ledgerMap.get(ref) ?? { count: 0, posted: 0n };
     if (prev.count >= 1) duplicateLedgerRefs.push(ref);
@@ -61,12 +116,13 @@ export function reconcileShopPayouts(shopRows, ledgerRows) {
   for (const [ref, shop] of shopMap) {
     const acc = ledgerMap.get(ref);
     if (!acc) {
+      if (shop.expectedNet === 0n) continue; // A retained fee still needs booking after a full refund.
       missingInAccounts += shop.expectedNet;
       discrepancies.push({ order_ref: ref, type: 'missing_in_accounts', delta: formatPenceGbp(-shop.expectedNet) });
       continue;
     }
     if (acc.posted !== shop.expectedNet) {
-      if (acc.posted === shop.gross && shop.fee > 0n) {
+      if (acc.posted === shop.gross - shop.refund && shop.fee > 0n) {
         unsplitFees += shop.fee;
         discrepancies.push({ order_ref: ref, type: 'gross_posted_without_fee_split', delta: formatPenceGbp(acc.posted - shop.expectedNet) });
       } else {
@@ -84,7 +140,7 @@ export function reconcileShopPayouts(shopRows, ledgerRows) {
 
   return {
     ordersChecked: shopMap.size,
-    ledgerEntriesChecked: ledgerRows.length,
+    ledgerEntriesChecked: postings.length,
     duplicateLedgerRefs: [...new Set(duplicateLedgerRefs)],
     discrepancies,
     bridge: {
